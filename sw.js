@@ -1,6 +1,6 @@
 // Service worker de ProgressGym: guarda la app en el teléfono para que funcione sin internet.
 // Si cambias index.html u otro archivo, sube el número de versión para que el teléfono descargue lo nuevo.
-const CACHE = 'progressgym-v2';
+const CACHE = 'progressgym-v3';
 const FILES = [
   './',
   './index.html',

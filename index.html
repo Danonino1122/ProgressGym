@@ -62,6 +62,19 @@
   .stepper input { height: 64px; text-align: center; font-size: 34px; font-weight: 800; }
   input, select { font: inherit; color: var(--text); background: var(--surface2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; width: 100%; }
   input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .badge.soft { background: var(--surface2); color: var(--muted); }
+  .hint.hint-up { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .hint.hint-ok { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
+  .hint-btn { display: block; margin-top: 8px; background: var(--accent); color: var(--accent-ink); font-weight: 700; border-radius: 10px; padding: 10px 14px; }
+  .feel-q { font-weight: 700; margin: 16px 0 8px; }
+  .feel { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .feel button { background: var(--surface2); border: 2px solid transparent; border-radius: 14px; padding: 12px 4px; display: flex; flex-direction: column; align-items: center; gap: 4px; font-weight: 700; font-size: 15px; min-height: 76px; }
+  .feel button:active { transform: scale(.97); }
+  .feel button.on { border-color: var(--accent); }
+  .feel-e { font-size: 26px; line-height: 1; }
+  .mini-row { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; background: var(--surface2); border-radius: 12px; padding: 12px; margin-top: 8px; }
+  .mini-row .grow { flex: 1; min-width: 0; }
+  .up-txt { color: var(--accent); white-space: nowrap; }
   .unit-toggle { display: flex; width: max-content; margin: 6px auto 0; background: var(--surface2); border-radius: 12px; padding: 4px; }
   .unit-toggle button { padding: 8px 24px; border-radius: 9px; background: none; font-weight: 700; color: var(--muted); }
   .unit-toggle button.on { background: var(--accent); color: var(--accent-ink); }
@@ -116,7 +129,14 @@ function load() {
 function normalize() {
   S.settings = Object.assign({ unit: 'kg', theme: 'dark' }, S.settings);
   const byId = {};
-  S.exercises.forEach(ex => { if (ex.unit !== 'kg' && ex.unit !== 'lb') ex.unit = S.settings.unit; byId[ex.id] = ex; });
+  S.exercises.forEach(ex => {
+    if (ex.unit !== 'kg' && ex.unit !== 'lb') ex.unit = S.settings.unit;
+    if (!(ex.repMax > 0)) ex.repMax = ex.targetReps || 12;           // antes: "reps meta"
+    if (!(ex.repMin > 0) || ex.repMin > ex.repMax) ex.repMin = Math.max(1, ex.repMax - 4);
+    if (!(ex.step > 0)) ex.step = ex.unit === 'lb' ? 5 : 2.5;
+    delete ex.targetReps;
+    byId[ex.id] = ex;
+  });
   S.logs.forEach(l => { if (l.u !== 'kg' && l.u !== 'lb') l.u = byId[l.exId] ? byId[l.exId].unit : S.settings.unit; });
 }
 function save() {
@@ -148,13 +168,48 @@ const inExNice = (l, ex) => l.u === ex.unit ? l.w : Math.round(inEx(l, ex) * 2) 
 const fmtLog = (l, ex) => fmtW(l.w, l.u) + (l.u !== ex.unit ? ` <span class="muted">(≈ ${fmtW(inExNice(l, ex), ex.unit)})</span>` : '');
 const fmtDate = d => new Date(d + 'T12:00').toLocaleDateString('es', { weekday: 'short', day: 'numeric', month: 'short' });
 
-/* ¿Toca subir peso? Últimas 2 sesiones con el mismo peso y reps >= meta */
-function shouldIncrease(ex) {
-  const [a, b] = logsOf(ex.id);
-  if (!a || !b) return false;
-  if (Math.abs(inEx(a, ex) - inEx(b, ex)) > 0.3) return false;
-  const target = ex.targetReps || 12;
-  return (a.r || 0) >= target && (b.r || 0) >= target;
+/* ============ ¿Cuándo subir el peso? (doble progresión) ============
+   Con el mismo peso vas sumando reps dentro de tu rango (ej. 8–12).
+   - "up":   2 sesiones seguidas con ese peso en las que te sobró (💪) o llegaste al tope de reps → sube.
+   - "hold": 2 sesiones seguidas en que te costó (😮‍💨) → mantén el peso y cuida la técnica.
+   - "time": 4+ semanas con el mismo peso (sirve aunque no hayas calificado las sesiones) → recordatorio suave. */
+const FEELS = { hard: { e: '😮‍💨', t: 'Me costó' }, ok: { e: '👍', t: 'Bien' }, easy: { e: '💪', t: 'Me sobró' } };
+const REMIND_WEEKS = 4;
+const daysBetween = (a, b) => Math.round((new Date(b + 'T12:00') - new Date(a + 'T12:00')) / 86400000);
+
+/* Registros más recientes que tienen el mismo peso que el último (la "racha" con el peso actual) */
+function currentStreak(ex) {
+  const logs = logsOf(ex.id);
+  if (!logs.length) return [];
+  const w0 = inEx(logs[0], ex), out = [];
+  for (const l of logs) { if (Math.abs(inEx(l, ex) - w0) > 0.3) break; out.push(l); }
+  return out;
+}
+const wasEasy = (l, ex) => l.f === 'easy' || (l.f !== 'hard' && (l.r || 0) >= ex.repMax);
+
+function progressStatus(ex) {
+  const streak = currentStreak(ex);
+  if (!streak.length) return null;
+  const u = ex.unit, last = streak[0];
+  const w = inExNice(last, ex);
+  const next = Math.round((w + (ex.step || 2.5)) * 100) / 100;
+  const weeks = Math.floor(daysBetween(streak[streak.length - 1].date, todayStr()) / 7);
+  if (streak.length >= 2 && wasEasy(streak[0], ex) && wasEasy(streak[1], ex))
+    return { kind: 'up', w, next, weeks,
+      msg: `Llevas 2 sesiones con ${fmtW(w, u)} y te sobró. ¡Toca subir a ${fmtW(next, u)}!` };
+  if (streak.length >= 2 && streak[0].f === 'hard' && streak[1].f === 'hard')
+    return { kind: 'hold', w, next, weeks,
+      msg: `Te costó las últimas 2 veces. Quédate en ${fmtW(w, u)}, cuida la técnica e intenta sumar 1 rep cada sesión.` };
+  if (weeks >= REMIND_WEEKS && last.f !== 'hard')
+    return { kind: 'time', w, next, weeks,
+      msg: `Llevas ${weeks} semanas con ${fmtW(w, u)}. Si ya llegas a ${ex.repMax} reps con buena técnica, prueba ${fmtW(next, u)}.` };
+  return null;
+}
+function statusBadge(st) {
+  if (!st) return '';
+  if (st.kind === 'up') return '<span class="badge">↑ subir</span>';
+  if (st.kind === 'time') return `<span class="badge soft">⏱ ${st.weeks} sem</span>`;
+  return '';
 }
 
 /* Grupo sugerido para hoy: lo que hiciste el mismo día la semana pasada; si no, el grupo más "olvidado" */
@@ -211,7 +266,17 @@ function viewHome() {
   const sug = suggestedGroupId();
   const today = todayStr();
   const doneToday = S.logs.filter(l => l.date === today).length;
+  const ready = S.exercises.map(ex => ({ ex, st: progressStatus(ex) }))
+    .filter(x => x.st && (x.st.kind === 'up' || x.st.kind === 'time'))
+    .sort((a, b) => (a.st.kind === 'up' ? 0 : 1) - (b.st.kind === 'up' ? 0 : 1));
   app.innerHTML = `
+    ${ready.length ? `<div class="card">
+      <div style="font-weight:800;margin-bottom:8px">↑ Listos para subir peso</div>
+      ${ready.map(({ ex, st }) => `<button class="mini-row" data-goex="${ex.id}">
+        <span class="grow"><b>${esc(ex.name)}</b> <span class="muted small">· ${esc(group(ex.groupId)?.name || '')}</span></span>
+        <span class="${st.kind === 'up' ? 'up-txt' : 'muted'} small">${st.kind === 'up' ? `${fmtW(st.w, ex.unit)} → <b>${fmtW(st.next, ex.unit)}</b>` : `⏱ ${st.weeks} sem`}</span>
+      </button>`).join('')}
+    </div>` : ''}
     ${sug ? `<div class="card">
       <div class="muted small">Hoy te toca probablemente</div>
       <div style="font-size:24px;font-weight:800;margin:4px 0">${esc(group(sug.id)?.name || '')}</div>
@@ -232,6 +297,7 @@ function viewHome() {
       }).join('')}
     </div>`;
   app.querySelectorAll('[data-g]').forEach(b => b.onclick = () => go('group', { id: b.dataset.g }));
+  app.querySelectorAll('[data-goex]').forEach(b => b.onclick = () => go('exercise', { id: b.dataset.goex }));
 }
 
 /* ============ Vista: grupo ============ */
@@ -247,8 +313,8 @@ function viewGroup({ id }) {
       const prev = isToday ? lastLogBefore(ex.id, today) : last;
       return `<button class="row" data-ex="${ex.id}">
         <div class="grow">
-          <div class="name">${esc(ex.name)}${shouldIncrease(ex) ? '<span class="badge">↑ subir</span>' : ''}</div>
-          <div class="muted small">${prev ? `Última vez: ${fmtW(prev.w, prev.u)}${prev.r ? ` × ${prev.r}` : ''} · ${daysAgo(prev.date)}` : 'Sin registros todavía'}</div>
+          <div class="name">${esc(ex.name)}${statusBadge(progressStatus(ex))}</div>
+          <div class="muted small">${prev ? `Última vez: ${fmtW(prev.w, prev.u)}${prev.r ? ` × ${prev.r}` : ''}${prev.f ? ' ' + FEELS[prev.f].e : ''} · ${daysAgo(prev.date)}` : 'Sin registros todavía'}</div>
         </div>
         <div class="weight-big ${isToday ? 'done-today' : ''}">${isToday ? '✓ ' + fmtW(last.w, last.u) : (last ? fmtW(last.w, last.u) : '—')}</div>
       </button>`;
@@ -264,7 +330,7 @@ function viewGroup({ id }) {
     const name = document.getElementById('newEx').value.trim();
     if (!name) return;
     const unit = S.settings.unit;
-    S.exercises.push({ id: uid(), groupId: id, name, unit, step: unit === 'lb' ? 5 : 2.5, targetReps: 12 });
+    S.exercises.push({ id: uid(), groupId: id, name, unit, step: unit === 'lb' ? 5 : 2.5, repMin: 8, repMax: 12 });
     save(); viewGroup({ id }); toast('Ejercicio agregado');
   };
   document.getElementById('addEx').onclick = add;
@@ -285,14 +351,17 @@ function viewExercise({ id }) {
   const prev = lastLogBefore(id, today) || (todayLog ? null : logs[0]);
   const unit = ex.unit;
   let w = todayLog ? inExNice(todayLog, ex) : (prev ? inExNice(prev, ex) : 0);
-  let r = todayLog ? (todayLog.r || '') : (prev && prev.r ? prev.r : (ex.targetReps || ''));
+  let r = todayLog ? (todayLog.r || '') : (prev && prev.r ? prev.r : ex.repMin);
   const step = ex.step || 2.5;
+  const st = progressStatus(ex);
+  const canApply = st && st.kind !== 'hold' && !todayLog;
 
   app.innerHTML = `
     <div class="card">
-      <div class="muted small">${prev ? `Última vez (${daysAgo(prev.date)}): <b style="color:var(--text)">${fmtLog(prev, ex)}${prev.r ? ` × ${prev.r} reps` : ''}</b>` : 'Primera vez con este ejercicio'}</div>
-      ${shouldIncrease(ex) ? `<div class="hint">💪 Llevas 2 sesiones con ${fmtW(inExNice(prev, ex), unit)} llegando a ${ex.targetReps} reps. ¡Prueba subir ${step} ${unit}!</div>` : ''}
-      ${todayLog ? `<div class="hint" style="color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)">✓ Ya registraste hoy. Si guardas, se actualiza.</div>` : ''}
+      <div class="muted small">${prev ? `Última vez (${daysAgo(prev.date)}): <b style="color:var(--text)">${fmtLog(prev, ex)}${prev.r ? ` × ${prev.r} reps` : ''}</b>${prev.f ? ` ${FEELS[prev.f].e} ${FEELS[prev.f].t}` : ''}` : 'Primera vez con este ejercicio'}</div>
+      ${st ? `<div class="hint ${st.kind === 'up' ? 'hint-up' : ''}">${st.kind === 'up' ? '💪 ' : st.kind === 'hold' ? '🧘 ' : '⏱ '}${st.msg}
+        ${canApply ? `<button class="hint-btn" id="applyNext">Usar ${fmtW(st.next, unit)}</button>` : ''}</div>` : ''}
+      ${todayLog ? `<div class="hint hint-ok">✓ Ya registraste hoy. Si tocas otra opción, se actualiza.</div>` : ''}
       <div class="stepper">
         <button id="minus" aria-label="Menos">−${step}</button>
         <input id="w" type="number" inputmode="decimal" step="any" value="${w}">
@@ -307,9 +376,14 @@ function viewExercise({ id }) {
         <button id="rminus" aria-label="Menos reps">−</button>
         <input id="r" type="number" inputmode="numeric" value="${r}" placeholder="—">
         <button id="rplus" aria-label="Más reps">+</button>
-        <span class="muted small">(opcional)</span>
+        <span class="muted small" style="white-space:nowrap">meta ${ex.repMin}–${ex.repMax}</span>
       </div>
-      <button class="primary" id="saveBtn">${todayLog ? '✓ Actualizar' : '✓ Guardar'}</button>
+      <div class="feel-q">¿Cómo te fue? <span class="muted small">(toca para guardar)</span></div>
+      <div class="feel">
+        ${Object.entries(FEELS).map(([k, v]) => `<button data-feel="${k}" class="${todayLog && todayLog.f === k ? 'on' : ''}">
+          <span class="feel-e">${v.e}</span><span>${v.t}</span></button>`).join('')}
+      </div>
+      <div class="muted small" style="margin-top:10px">💪 <b>Me sobró</b>: llegaste a ${ex.repMax} reps o pudiste hacer más. Con 2 sesiones así, te aviso que toca subir.</div>
     </div>
 
     ${logs.length >= 2 ? `<div class="section-title">Progreso (${unit})</div><div class="card">${chartSVG(logs.slice().reverse(), ex)}</div>` : ''}
@@ -318,7 +392,7 @@ function viewExercise({ id }) {
     <div class="card">
       ${logs.length ? `<ul class="hist">${logs.map(l => `<li>
         <span>${fmtDate(l.date)}</span>
-        <span><b>${fmtLog(l, ex)}</b>${l.r ? ` <span class="muted">× ${l.r}</span>` : ''}
+        <span><b>${fmtLog(l, ex)}</b>${l.r ? ` <span class="muted">× ${l.r}</span>` : ''}${l.f ? ` <span title="${FEELS[l.f].t}">${FEELS[l.f].e}</span>` : ''}
           <button class="del" data-del="${l.id}" aria-label="Borrar registro">✕</button></span>
       </li>`).join('')}</ul>` : '<div class="muted small">Sin registros.</div>'}
     </div>
@@ -327,8 +401,11 @@ function viewExercise({ id }) {
     <div class="card">
       <label class="field"><span>Incremento de peso (${unit})</span>
         <select id="stepSel">${[1, 1.25, 2, 2.5, 5, 10].map(v => `<option ${v === step ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
-      <label class="field"><span>Reps meta (para sugerirte subir peso)</span>
-        <input id="target" type="number" inputmode="numeric" value="${ex.targetReps || 12}"></label>
+      <div class="field"><span class="muted small" style="display:block;margin-bottom:6px">Rango de reps (al llegar al máximo, toca subir peso)</span>
+        <div class="btn-pair">
+          <input id="repMin" type="number" inputmode="numeric" value="${ex.repMin}" aria-label="Reps mínimas">
+          <input id="repMax" type="number" inputmode="numeric" value="${ex.repMax}" aria-label="Reps máximas">
+        </div></div>
       <div class="btn-pair">
         <button class="secondary" id="renameEx">Renombrar</button>
         <button class="secondary danger-txt" id="deleteEx">Borrar</button>
@@ -341,17 +418,28 @@ function viewExercise({ id }) {
   document.getElementById('minus').onclick = () => wIn.value = round((+wIn.value || 0) - step);
   document.getElementById('rplus').onclick = () => rIn.value = (+rIn.value || 0) + 1;
   document.getElementById('rminus').onclick = () => rIn.value = Math.max(0, (+rIn.value || 0) - 1) || '';
-  document.getElementById('saveBtn').onclick = () => {
+  const applyBtn = document.getElementById('applyNext');
+  if (applyBtn) applyBtn.onclick = () => {
+    wIn.value = st.next; rIn.value = ex.repMin;
+    toast(`Peso en ${fmtW(st.next, unit)}. Cuando termines, dime cómo te fue`);
+  };
+  /* Cada botón de "¿Cómo te fue?" guarda el registro de hoy (un solo toque) */
+  app.querySelectorAll('[data-feel]').forEach(b => b.onclick = () => {
+    const f = b.dataset.feel;
     const wv = round(parseFloat(wIn.value));
     if (!(wv >= 0) || isNaN(wv)) return toast('Pon un peso válido');
     const rv = parseInt(rIn.value, 10) || null;
-    if (todayLog) { todayLog.w = wv; todayLog.r = rv; todayLog.u = unit; }
-    else S.logs.push({ id: uid(), exId: id, date: today, w: wv, r: rv, u: unit });
+    if (todayLog) Object.assign(todayLog, { w: wv, r: rv, u: unit, f });
+    else S.logs.push({ id: uid(), exId: id, date: today, w: wv, r: rv, u: unit, f });
     save();
     const diff = prev ? round(wv - inEx(prev, ex)) : 0;
-    toast(diff >= 0.5 ? `💪 +${diff} ${unit} vs. la última vez` : '✓ Guardado');
+    const after = progressStatus(ex);
+    toast(diff >= 0.5 ? `💪 +${diff} ${unit} vs. la última vez`
+      : after && after.kind === 'up' ? '↑ ¡La próxima vez toca subir!'
+      : f === 'easy' ? '💪 Anotado. Si se repite, toca subir'
+      : f === 'hard' ? '😮‍💨 Anotado. ¡Ya saldrá!' : '👍 Anotado');
     history.back(); // mantiene sincronizado el botón "atrás" del teléfono
-  };
+  });
   app.querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
     if (!confirm('¿Borrar este registro?')) return;
     S.logs = S.logs.filter(l => l.id !== b.dataset.del); save(); viewExercise({ id });
@@ -373,7 +461,15 @@ function viewExercise({ id }) {
     save(); viewExercise({ id }); toast(`"${ex.name}" ahora en ${to}`);
   });
   document.getElementById('stepSel').onchange = e => { ex.step = +e.target.value; save(); viewExercise({ id }); };
-  document.getElementById('target').onchange = e => { ex.targetReps = Math.max(1, parseInt(e.target.value, 10) || 12); save(); };
+  const repChange = () => {
+    let a = parseInt(document.getElementById('repMin').value, 10) || ex.repMin;
+    let b = parseInt(document.getElementById('repMax').value, 10) || ex.repMax;
+    a = Math.max(1, a); b = Math.max(1, b);
+    if (a > b) [a, b] = [b, a];
+    ex.repMin = a; ex.repMax = b; save(); viewExercise({ id });
+  };
+  document.getElementById('repMin').onchange = repChange;
+  document.getElementById('repMax').onchange = repChange;
   document.getElementById('renameEx').onclick = () => {
     const n = prompt('Nuevo nombre', ex.name);
     if (n && n.trim()) { ex.name = n.trim(); save(); viewExercise({ id }); }
