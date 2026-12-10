@@ -62,6 +62,9 @@
   .stepper input { height: 64px; text-align: center; font-size: 34px; font-weight: 800; }
   input, select { font: inherit; color: var(--text); background: var(--surface2); border: 1px solid var(--line); border-radius: 12px; padding: 12px; width: 100%; }
   input:focus, select:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .unit-toggle { display: flex; width: max-content; margin: 6px auto 0; background: var(--surface2); border-radius: 12px; padding: 4px; }
+  .unit-toggle button { padding: 8px 24px; border-radius: 9px; background: none; font-weight: 700; color: var(--muted); }
+  .unit-toggle button.on { background: var(--accent); color: var(--accent-ink); }
   .reps { display: flex; align-items: center; gap: 10px; margin: 14px 0; }
   .reps input { width: 90px; text-align: center; font-size: 20px; font-weight: 700; }
   .reps button { width: 48px; height: 48px; border-radius: 12px; background: var(--surface2); font-size: 20px; }
@@ -105,7 +108,16 @@ let S;
 function load() {
   try { S = JSON.parse(localStorage.getItem(KEY)); } catch { S = null; }
   if (!S || !Array.isArray(S.groups)) S = defaultState();
+  normalize();
+}
+/* Migración: antes la unidad era una sola para toda la app.
+   Ahora cada ejercicio tiene su unidad (ex.unit) y cada registro guarda la suya (log.u).
+   A los datos viejos se les asigna la unidad que estaba elegida, sin tocar los números. */
+function normalize() {
   S.settings = Object.assign({ unit: 'kg', theme: 'dark' }, S.settings);
+  const byId = {};
+  S.exercises.forEach(ex => { if (ex.unit !== 'kg' && ex.unit !== 'lb') ex.unit = S.settings.unit; byId[ex.id] = ex; });
+  S.logs.forEach(l => { if (l.u !== 'kg' && l.u !== 'lb') l.u = byId[l.exId] ? byId[l.exId].unit : S.settings.unit; });
 }
 function save() {
   try { localStorage.setItem(KEY, JSON.stringify(S)); }
@@ -125,14 +137,22 @@ function daysAgo(date) {
   if (diff === 1) return 'ayer';
   return `hace ${diff} días`;
 }
-const fmtW = w => `${+(+w).toFixed(2)} ${S.settings.unit}`;
+const fmtW = (w, u) => `${+(+w).toFixed(2)} ${u}`;
+const LB_PER_KG = 2.20462;
+const conv = (w, from, to) => from === to ? w : (to === 'lb' ? w * LB_PER_KG : w / LB_PER_KG);
+/* Peso de un registro expresado en la unidad actual del ejercicio */
+const inEx = (l, ex) => conv(l.w, l.u, ex.unit);
+/* Igual, pero redondeado a 0.5 cuando hubo conversión (para prellenar y comparar) */
+const inExNice = (l, ex) => l.u === ex.unit ? l.w : Math.round(inEx(l, ex) * 2) / 2;
+/* "20 kg", o "20 kg (≈ 44 lb)" si el registro está en otra unidad que el ejercicio */
+const fmtLog = (l, ex) => fmtW(l.w, l.u) + (l.u !== ex.unit ? ` <span class="muted">(≈ ${fmtW(inExNice(l, ex), ex.unit)})</span>` : '');
 const fmtDate = d => new Date(d + 'T12:00').toLocaleDateString('es', { weekday: 'short', day: 'numeric', month: 'short' });
 
 /* ¿Toca subir peso? Últimas 2 sesiones con el mismo peso y reps >= meta */
 function shouldIncrease(ex) {
   const [a, b] = logsOf(ex.id);
   if (!a || !b) return false;
-  if (a.w !== b.w) return false;
+  if (Math.abs(inEx(a, ex) - inEx(b, ex)) > 0.3) return false;
   const target = ex.targetReps || 12;
   return (a.r || 0) >= target && (b.r || 0) >= target;
 }
@@ -228,9 +248,9 @@ function viewGroup({ id }) {
       return `<button class="row" data-ex="${ex.id}">
         <div class="grow">
           <div class="name">${esc(ex.name)}${shouldIncrease(ex) ? '<span class="badge">↑ subir</span>' : ''}</div>
-          <div class="muted small">${prev ? `Última vez: ${fmtW(prev.w)}${prev.r ? ` × ${prev.r}` : ''} · ${daysAgo(prev.date)}` : 'Sin registros todavía'}</div>
+          <div class="muted small">${prev ? `Última vez: ${fmtW(prev.w, prev.u)}${prev.r ? ` × ${prev.r}` : ''} · ${daysAgo(prev.date)}` : 'Sin registros todavía'}</div>
         </div>
-        <div class="weight-big ${isToday ? 'done-today' : ''}">${isToday ? '✓ ' + fmtW(last.w) : (last ? fmtW(last.w) : '—')}</div>
+        <div class="weight-big ${isToday ? 'done-today' : ''}">${isToday ? '✓ ' + fmtW(last.w, last.u) : (last ? fmtW(last.w, last.u) : '—')}</div>
       </button>`;
     }).join('') : `<div class="empty muted">Aún no hay ejercicios en ${esc(g.name)}.</div>`}
     <div class="card">
@@ -243,7 +263,8 @@ function viewGroup({ id }) {
   const add = () => {
     const name = document.getElementById('newEx').value.trim();
     if (!name) return;
-    S.exercises.push({ id: uid(), groupId: id, name, step: 2.5, targetReps: 12 });
+    const unit = S.settings.unit;
+    S.exercises.push({ id: uid(), groupId: id, name, unit, step: unit === 'lb' ? 5 : 2.5, targetReps: 12 });
     save(); viewGroup({ id }); toast('Ejercicio agregado');
   };
   document.getElementById('addEx').onclick = add;
@@ -262,21 +283,25 @@ function viewExercise({ id }) {
   const logs = logsOf(id);
   const todayLog = logs.find(l => l.date === today);
   const prev = lastLogBefore(id, today) || (todayLog ? null : logs[0]);
-  let w = todayLog ? todayLog.w : (prev ? prev.w : 0);
+  const unit = ex.unit;
+  let w = todayLog ? inExNice(todayLog, ex) : (prev ? inExNice(prev, ex) : 0);
   let r = todayLog ? (todayLog.r || '') : (prev && prev.r ? prev.r : (ex.targetReps || ''));
   const step = ex.step || 2.5;
 
   app.innerHTML = `
     <div class="card">
-      <div class="muted small">${prev ? `Última vez (${daysAgo(prev.date)}): <b style="color:var(--text)">${fmtW(prev.w)}${prev.r ? ` × ${prev.r} reps` : ''}</b>` : 'Primera vez con este ejercicio'}</div>
-      ${shouldIncrease(ex) ? `<div class="hint">💪 Llevas 2 sesiones con ${fmtW(prev.w)} llegando a ${ex.targetReps} reps. ¡Prueba subir ${step} ${S.settings.unit}!</div>` : ''}
+      <div class="muted small">${prev ? `Última vez (${daysAgo(prev.date)}): <b style="color:var(--text)">${fmtLog(prev, ex)}${prev.r ? ` × ${prev.r} reps` : ''}</b>` : 'Primera vez con este ejercicio'}</div>
+      ${shouldIncrease(ex) ? `<div class="hint">💪 Llevas 2 sesiones con ${fmtW(inExNice(prev, ex), unit)} llegando a ${ex.targetReps} reps. ¡Prueba subir ${step} ${unit}!</div>` : ''}
       ${todayLog ? `<div class="hint" style="color:var(--accent);background:color-mix(in srgb,var(--accent) 14%,transparent)">✓ Ya registraste hoy. Si guardas, se actualiza.</div>` : ''}
       <div class="stepper">
         <button id="minus" aria-label="Menos">−${step}</button>
         <input id="w" type="number" inputmode="decimal" step="any" value="${w}">
         <button id="plus" aria-label="Más">+${step}</button>
       </div>
-      <div class="muted small" style="text-align:center">${S.settings.unit}</div>
+      <div class="unit-toggle" role="group" aria-label="Unidad de este ejercicio">
+        <button data-unit="kg" class="${unit === 'kg' ? 'on' : ''}" aria-pressed="${unit === 'kg'}">kg</button>
+        <button data-unit="lb" class="${unit === 'lb' ? 'on' : ''}" aria-pressed="${unit === 'lb'}">lb</button>
+      </div>
       <div class="reps">
         <span class="muted">Reps</span>
         <button id="rminus" aria-label="Menos reps">−</button>
@@ -287,20 +312,20 @@ function viewExercise({ id }) {
       <button class="primary" id="saveBtn">${todayLog ? '✓ Actualizar' : '✓ Guardar'}</button>
     </div>
 
-    ${logs.length >= 2 ? `<div class="section-title">Progreso</div><div class="card">${chartSVG(logs.slice().reverse())}</div>` : ''}
+    ${logs.length >= 2 ? `<div class="section-title">Progreso (${unit})</div><div class="card">${chartSVG(logs.slice().reverse(), ex)}</div>` : ''}
 
     <div class="section-title">Historial</div>
     <div class="card">
       ${logs.length ? `<ul class="hist">${logs.map(l => `<li>
         <span>${fmtDate(l.date)}</span>
-        <span><b>${fmtW(l.w)}</b>${l.r ? ` <span class="muted">× ${l.r}</span>` : ''}
+        <span><b>${fmtLog(l, ex)}</b>${l.r ? ` <span class="muted">× ${l.r}</span>` : ''}
           <button class="del" data-del="${l.id}" aria-label="Borrar registro">✕</button></span>
       </li>`).join('')}</ul>` : '<div class="muted small">Sin registros.</div>'}
     </div>
 
     <div class="section-title">Ajustes del ejercicio</div>
     <div class="card">
-      <label class="field"><span>Incremento de peso (${S.settings.unit})</span>
+      <label class="field"><span>Incremento de peso (${unit})</span>
         <select id="stepSel">${[1, 1.25, 2, 2.5, 5, 10].map(v => `<option ${v === step ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
       <label class="field"><span>Reps meta (para sugerirte subir peso)</span>
         <input id="target" type="number" inputmode="numeric" value="${ex.targetReps || 12}"></label>
@@ -320,16 +345,32 @@ function viewExercise({ id }) {
     const wv = round(parseFloat(wIn.value));
     if (!(wv >= 0) || isNaN(wv)) return toast('Pon un peso válido');
     const rv = parseInt(rIn.value, 10) || null;
-    if (todayLog) { todayLog.w = wv; todayLog.r = rv; }
-    else S.logs.push({ id: uid(), exId: id, date: today, w: wv, r: rv });
+    if (todayLog) { todayLog.w = wv; todayLog.r = rv; todayLog.u = unit; }
+    else S.logs.push({ id: uid(), exId: id, date: today, w: wv, r: rv, u: unit });
     save();
-    const diff = prev ? wv - prev.w : 0;
-    toast(diff > 0 ? `💪 +${round(diff)} ${S.settings.unit} vs. la última vez` : '✓ Guardado');
+    const diff = prev ? round(wv - inEx(prev, ex)) : 0;
+    toast(diff >= 0.5 ? `💪 +${diff} ${unit} vs. la última vez` : '✓ Guardado');
     history.back(); // mantiene sincronizado el botón "atrás" del teléfono
   };
   app.querySelectorAll('[data-del]').forEach(b => b.onclick = () => {
     if (!confirm('¿Borrar este registro?')) return;
     S.logs = S.logs.filter(l => l.id !== b.dataset.del); save(); viewExercise({ id });
+  });
+  /* Cambiar la unidad de ESTE ejercicio (no afecta a los demás) */
+  app.querySelectorAll('[data-unit]').forEach(b => b.onclick = () => {
+    const to = b.dataset.unit, from = ex.unit;
+    if (to === from) return;
+    const old = logs.filter(l => l.u === from);
+    if (old.length && confirm(
+      `¿Los ${old.length} registro(s) anteriores de "${ex.name}" en realidad estaban en ${to}?\n\n` +
+      `Aceptar: se marcan como ${to} (los números no cambian).\n` +
+      `Cancelar: se quedan en ${from}.`)) {
+      old.forEach(l => l.u = to);
+    }
+    ex.unit = to;
+    if (to === 'lb' && ex.step === 2.5) ex.step = 5;
+    else if (to === 'kg' && ex.step === 5) ex.step = 2.5;
+    save(); viewExercise({ id }); toast(`"${ex.name}" ahora en ${to}`);
   });
   document.getElementById('stepSel').onchange = e => { ex.step = +e.target.value; save(); viewExercise({ id }); };
   document.getElementById('target').onchange = e => { ex.targetReps = Math.max(1, parseInt(e.target.value, 10) || 12); save(); };
@@ -346,8 +387,9 @@ function viewExercise({ id }) {
 }
 
 /* Mini gráfica de línea (últimas 12 sesiones) */
-function chartSVG(logs) {
-  const data = logs.slice(-12);
+function chartSVG(logs, ex) {
+  const data = logs.slice(-12).map(l => ({ w: inEx(l, ex) }));
+  const fmtW = w => `${+(+w).toFixed(1)} ${ex.unit}`;
   const W = 320, H = 140, P = 22;
   const ws = data.map(l => l.w);
   let min = Math.min(...ws), max = Math.max(...ws);
@@ -368,10 +410,11 @@ function viewSettings() {
   setTitle('Ajustes');
   app.innerHTML = `
     <div class="card">
-      <label class="field"><span>Unidad</span>
+      <label class="field"><span>Unidad para ejercicios nuevos</span>
         <select id="unit"><option ${S.settings.unit === 'kg' ? 'selected' : ''}>kg</option><option ${S.settings.unit === 'lb' ? 'selected' : ''}>lb</option></select></label>
       <label class="field"><span>Tema</span>
         <select id="theme"><option value="dark" ${S.settings.theme === 'dark' ? 'selected' : ''}>Oscuro</option><option value="light" ${S.settings.theme === 'light' ? 'selected' : ''}>Claro</option></select></label>
+      <div class="muted small">Cada ejercicio guarda su propia unidad. Para cambiarla, abre el ejercicio y toca <b>kg</b> o <b>lb</b> debajo del peso.</div>
     </div>
     <div class="section-title">Grupos musculares</div>
     <div class="card">
@@ -409,7 +452,7 @@ function viewSettings() {
       const data = JSON.parse(await f.text());
       if (!Array.isArray(data.groups) || !Array.isArray(data.exercises) || !Array.isArray(data.logs)) throw 0;
       if (!confirm('Esto reemplazará los datos actuales con el respaldo. ¿Continuar?')) return;
-      S = data; S.settings = Object.assign({ unit: 'kg', theme: 'dark' }, S.settings);
+      S = data; normalize();
       save(); applyTheme(); toast('Respaldo importado'); viewSettings();
     } catch { toast('Archivo no válido'); }
   };
